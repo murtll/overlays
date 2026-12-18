@@ -11,6 +11,7 @@ permissions:
   pull-requests: write
 jobs:
   stale:
+    if: github.repository_owner == 'siderolabs'
     runs-on:
       - ubuntu-latest
     steps:

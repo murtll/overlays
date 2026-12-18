@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The HeimdallOS Authors.
+#
+# Keeps ghcr.io/<target_owner>/overlays fed from siderolabs/overlays: every
+# release tag of the tracked line is mirrored image for image, the digests are
+# recorded under heimdall/state, and the result arrives as a pull request.
+# Nothing here publishes a catalogue image for a HeimdallOS version; that is
+# heimdall-publish-catalogue.yaml, which this workflow only prepares the state
+# for.
+#
+# The schedule is a reconciliation, not a freshness mechanism: a new upstream
+# tag is picked up the day after it exists, and a rerun of a tag that is already
+# recorded produces no diff because the state is written in a stable order.
+name: heimdall-mirror
+"on":
+  schedule:
+    - cron: 15 5 * * *
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Read the registries and report what would change, push nothing
+        type: boolean
+        default: false
+      backfill:
+        description: Mirror every version listed in backfill_tags in heimdall/config.json
+        type: boolean
+        default: false
+      upstream_tag:
+        description: Upstream catalogue tag, such as v1.15.0-beta.1; empty mirrors the tracked line
+        type: string
+        default: ""
+  pull_request:
+    paths:
+      - heimdall/**
+      - .github/workflows/heimdall-mirror.yaml
+permissions:
+  contents: write
+  packages: write
+  pull-requests: write
+  id-token: write
+concurrency:
+  group: heimdall-mirror-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  CRANE_VERSION: v0.22.1
+  COSIGN_VERSION: v3.1.6
+  # a pull request only reads the registries, it never pushes
+  DRY_RUN: ${{ (github.event_name == 'pull_request' || inputs.dry_run) && 'true' || 'false' }}
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: unit tests
+        run: python3 -m unittest discover -v -s heimdall
+
+      - name: install crane and cosign
+        # The versions and checksums match hack/heimdall/install-ci-tools.sh in
+        # HeimdallOS/heimdall, so both halves of a release pull the same tools.
+        run: |
+          set -euo pipefail
+
+          case "$(uname -m)" in
+            x86_64)
+              crane_archive="go-containerregistry_Linux_x86_64.tar.gz"
+              crane_sha256="0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0"
+              cosign_binary="cosign-linux-amd64"
+              cosign_sha256="318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
+              ;;
+            aarch64)
+              crane_archive="go-containerregistry_Linux_arm64.tar.gz"
+              crane_sha256="898c0cff975f898a33e8c4580bdafb0e7c02c7faa33374e946762f97c4ab7110"
+              cosign_binary="cosign-linux-arm64"
+              cosign_sha256="bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334"
+              ;;
+            *)
+              echo "::error::no pinned checksums for $(uname -m)"
+              exit 1
+              ;;
+          esac
+
+          bin="${RUNNER_TEMP}/bin"
+          work="$(mktemp -d)"
+          mkdir -p "${bin}"
+
+          url="https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}"
+          curl -fsSL --retry 3 -o "${work}/${crane_archive}" "${url}/${crane_archive}"
+          echo "${crane_sha256}  ${work}/${crane_archive}" | sha256sum -c -
+          tar -xzf "${work}/${crane_archive}" -C "${bin}" crane
+
+          url="https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}"
+          curl -fsSL --retry 3 -o "${work}/${cosign_binary}" "${url}/${cosign_binary}"
+          echo "${cosign_sha256}  ${work}/${cosign_binary}" | sha256sum -c -
+          install -m 0755 "${work}/${cosign_binary}" "${bin}/cosign"
+
+          echo "${bin}" >> "${GITHUB_PATH}"
+
+      - name: login to the registry
+        # crane reads the source catalogue anonymously, but copying into our
+        # own namespace needs the workflow token, and so does cosign sign
+        if: env.DRY_RUN != 'true'
+        env:
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+
+          echo "${GITHUB_TOKEN}" | crane auth login ghcr.io --username "${GH_ACTOR}" --password-stdin
+
+      - name: mirror the catalogue
+        id: mirror
+        env:
+          BACKFILL: ${{ inputs.backfill && 'true' || 'false' }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+
+          dry_run=()
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            dry_run=(--dry-run)
+            echo "reading the registries without writing to them"
+          fi
+
+          # every state this run records, and therefore every state we can
+          # render: the backfill only writes the configured tags, so it cannot
+          # fall back to the newest upstream tag
+          targets=()
+          if [[ "${BACKFILL}" == "true" ]]; then
+            python3 heimdall/mirror.py sync --backfill "${dry_run[@]}"
+            mapfile -t targets < <(jq -r '.backfill_tags | .[]' heimdall/config.json | sort -u)
+          elif [[ -n "${UPSTREAM_TAG}" ]]; then
+            python3 heimdall/mirror.py sync --upstream-tag "${UPSTREAM_TAG}" "${dry_run[@]}"
+            targets=("${UPSTREAM_TAG}")
+          else
+            mapfile -t tags < <(python3 heimdall/mirror.py discover)
+            if [[ "${#tags[@]}" -eq 0 ]]; then
+              echo "::error::the tracked line has no release tags"
+              exit 1
+            fi
+            latest="${tags[${#tags[@]} - 1]}"
+            for tag in "${tags[@]}"; do
+              # an unrecorded tag is new; the newest is re-synced anyway, in
+              # case upstream moved the images under the same catalogue tag
+              if [[ ! -f "heimdall/state/${tag}.json" || "${tag}" == "${latest}" ]]; then
+                python3 heimdall/mirror.py sync --upstream-tag "${tag}" "${dry_run[@]}"
+              fi
+            done
+            targets=("${latest}")
+          fi
+
+          if [[ "${#targets[@]}" -eq 0 ]]; then
+            echo "::error::nothing was mirrored, so there is no state to render"
+            exit 1
+          fi
+
+          echo "latest=${targets[${#targets[@]} - 1]}" >> "${GITHUB_OUTPUT}"
+          for target in "${targets[@]}"; do
+            python3 heimdall/mirror.py render --upstream-tag "${target}" \
+              --output "${RUNNER_TEMP}/overlays-${target}.yaml"
+          done
+
+      - name: report the visibility of the mirrored packages
+        # The first push creates a private package. talosctl pulls the catalogue
+        # anonymously, so a private package fails the bundle with DENIED.
+        if: env.DRY_RUN != 'true'
+        run: |
+          set -euo pipefail
+
+          owner="$(jq -r '.target_owner' heimdall/config.json)"
+          catalogue_image="$(jq -r '.catalogue_image' heimdall/config.json)"
+          repositories="$({
+            jq -r '.overlays[].image' heimdall/state/*.json |
+              sed -E 's#^[^/]+/[^/]+/([^:@]+).*#\1#'
+            echo "${catalogue_image}"
+          } | sort -u)"
+
+          for repository in ${repositories}; do
+            if visibility="$(gh api "/users/${owner}/packages/container/${repository}" --jq .visibility 2>/dev/null)"; then
+              if [[ "${visibility}" != "public" ]]; then
+                echo "::warning::ghcr.io/${owner}/${repository} is ${visibility}; make it public or talosctl cannot pull it"
+              fi
+            else
+              echo "::notice::the visibility of ghcr.io/${owner}/${repository} is unreadable; check that it is public"
+            fi
+          done
+
+      - name: open the pull request
+        if: env.DRY_RUN != 'true'
+        env:
+          LATEST: ${{ steps.mirror.outputs.latest }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$(git status --porcelain heimdall/state)" ]]; then
+            echo "the state is unchanged, nothing to propose"
+            exit 0
+          fi
+
+          branch="heimdall/mirror-state"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${branch}"
+          git add heimdall/state
+          git commit -s -m "chore(heimdall): mirror the overlays catalogue state"
+          git push --force origin "${branch}"
+
+          number="$(gh pr list --head "${branch}" --json number --jq '.[0].number // ""')"
+          if [[ -z "${number}" ]]; then
+            gh pr create --base main --head "${branch}" \
+              --title "chore(heimdall): mirror the overlays catalogue state" \
+              --body "Records the mirrored overlays catalogue of ${LATEST} in heimdall/state, which heimdall-publish-catalogue.yaml renders a catalogue image from." ||
+              true
+            number="$(gh pr list --head "${branch}" --json number --jq '.[0].number // ""')"
+          fi
+
+          if [[ -z "${number}" ]]; then
+            echo "::error::no pull request for ${branch}; open one by hand"
+            exit 1
+          fi
+
+          # auto-merge needs a repository setting that a fork may not have
+          gh pr merge "${number}" --auto --squash --delete-branch ||
+            echo "::notice::automatic merge is not enabled; merge #${number} by hand"

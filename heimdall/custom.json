@@ -1,0 +1,4 @@
+{
+  "$comment": "Overlays appended to every generated overlays.yaml by heimdall/mirror.py render. Each entry is {\"name\": \"<overlay name>\", \"image\": \"ghcr.io/murtll/<repository>:<tag>\", \"digest\": \"sha256:<hex>\"}; the image must stay a tag reference, talosctl parses it as a tag.",
+  "overlays": []
+}

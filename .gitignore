@@ -6,3 +6,5 @@ _out
 *.local.md
 *.override.md
 internal/overlays/overlays-generated.yaml
+heimdall/stage
+__pycache__/

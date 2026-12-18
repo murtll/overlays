@@ -1,0 +1,17 @@
+{
+  "$comment": "exclude_tags_regex drops the git describe dev tags upstream builds from commits; backfill_tags maps a publication version to the upstream catalogue it ships.",
+  "upstream_repo": "siderolabs/overlays",
+  "upstream_branch": "release-1.15",
+  "source_registry": "ghcr.io",
+  "source_owner": "siderolabs",
+  "target_registry": "ghcr.io",
+  "target_owner": "murtll",
+  "catalogue_image": "overlays",
+  "catalogue_file": "overlays.yaml",
+  "exclude_tags_regex": "-[0-9]+-g[0-9a-f]{7,40}$",
+  "backfill_tags": {
+    "v1.15.0-heimdall.1": "v1.15.0-beta.1",
+    "v1.15.0-heimdall.2": "v1.15.0-beta.1",
+    "v1.15.0-edge.20261215": "v1.15.0-beta.1"
+  }
+}

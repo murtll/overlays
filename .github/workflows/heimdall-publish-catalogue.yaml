@@ -1,0 +1,242 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The HeimdallOS Authors.
+#
+# Publishes the overlays catalogue for one HeimdallOS version: renders
+# overlays.yaml from the mirrored state, packs it into a scratch image tagged
+# with that version, pushes it to ghcr.io/<target_owner>/overlays and signs it.
+# talosctl reads exactly this tag when it resolves talos-bundle for a version,
+# so the tag has to be the HeimdallOS version, not an upstream one.
+#
+# HeimdallOS/heimdall dispatches this workflow from heimdall-release.yaml and
+# passes the refs its recipe catalogue pinned; the render fails if any of them
+# is missing from the catalogue we are about to publish.
+name: heimdall-publish-catalogue
+"on":
+  workflow_dispatch:
+    inputs:
+      publish_version:
+        description: HeimdallOS version to publish the catalogue for, such as v1.15.0-heimdall.3
+        required: true
+        type: string
+      upstream_tag:
+        description: Upstream catalogue tag; empty uses backfill_tags, then the newest tracked tag
+        required: false
+        type: string
+        default: ""
+      required_refs_b64:
+        description: Base64 of newline separated <ref>@sha256:<hex> lines the catalogue must contain
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: Render, validate and build, but push and sign nothing
+        required: false
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+concurrency:
+  group: heimdall-publish-catalogue
+  cancel-in-progress: false
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  CRANE_VERSION: v0.22.1
+  COSIGN_VERSION: v3.1.6
+  PUBLISH_VERSION: ${{ inputs.publish_version }}
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: check the version
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${PUBLISH_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::${PUBLISH_VERSION} is not a version with a v prefix, such as v1.15.0-heimdall.3"
+            exit 1
+          fi
+
+      - name: unit tests
+        run: python3 -m unittest discover -v -s heimdall
+
+      - name: install crane and cosign
+        # The versions and checksums match hack/heimdall/install-ci-tools.sh in
+        # HeimdallOS/heimdall, so both halves of a release pull the same tools.
+        run: |
+          set -euo pipefail
+
+          case "$(uname -m)" in
+            x86_64)
+              crane_archive="go-containerregistry_Linux_x86_64.tar.gz"
+              crane_sha256="0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0"
+              cosign_binary="cosign-linux-amd64"
+              cosign_sha256="318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
+              ;;
+            aarch64)
+              crane_archive="go-containerregistry_Linux_arm64.tar.gz"
+              crane_sha256="898c0cff975f898a33e8c4580bdafb0e7c02c7faa33374e946762f97c4ab7110"
+              cosign_binary="cosign-linux-arm64"
+              cosign_sha256="bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334"
+              ;;
+            *)
+              echo "::error::no pinned checksums for $(uname -m)"
+              exit 1
+              ;;
+          esac
+
+          bin="${RUNNER_TEMP}/bin"
+          work="$(mktemp -d)"
+          mkdir -p "${bin}"
+
+          url="https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}"
+          curl -fsSL --retry 3 -o "${work}/${crane_archive}" "${url}/${crane_archive}"
+          echo "${crane_sha256}  ${work}/${crane_archive}" | sha256sum -c -
+          tar -xzf "${work}/${crane_archive}" -C "${bin}" crane
+
+          url="https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}"
+          curl -fsSL --retry 3 -o "${work}/${cosign_binary}" "${url}/${cosign_binary}"
+          echo "${cosign_sha256}  ${work}/${cosign_binary}" | sha256sum -c -
+          install -m 0755 "${work}/${cosign_binary}" "${bin}/cosign"
+
+          echo "${bin}" >> "${GITHUB_PATH}"
+
+      - name: resolve the upstream catalogue
+        id: upstream
+        env:
+          INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+
+          # an explicit tag wins; then the version this publication ships, so a
+          # later upstream tag cannot silently change an older release
+          upstream="${INPUT_UPSTREAM_TAG}"
+          if [[ -z "${upstream}" ]]; then
+            upstream="$(jq -r --arg version "${PUBLISH_VERSION}" '.backfill_tags[$version] // ""' heimdall/config.json)"
+          fi
+          if [[ -z "${upstream}" ]]; then
+            upstream="$(python3 heimdall/mirror.py discover --latest)"
+          fi
+
+          echo "upstream=${upstream}" >> "${GITHUB_OUTPUT}"
+          echo "publishing ${PUBLISH_VERSION} from ${upstream}"
+
+      - name: login to the registry
+        # before the mirror: the sync copies images into our own namespace and
+        # signs them, both of which need the workflow token
+        if: inputs.dry_run != true
+        env:
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+
+          echo "${GITHUB_TOKEN}" | crane auth login ghcr.io --username "${GH_ACTOR}" --password-stdin
+
+      - name: mirror the catalogue
+        env:
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.upstream }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: |
+          set -euo pipefail
+
+          python3 heimdall/mirror.py sync --upstream-tag "${UPSTREAM_TAG}" ${DRY_RUN}
+
+      - name: render the catalogue
+        env:
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.upstream }}
+          REQUIRED_REFS_B64: ${{ inputs.required_refs_b64 }}
+        run: |
+          set -euo pipefail
+
+          args=(--upstream-tag "${UPSTREAM_TAG}" --output heimdall/stage/overlays.yaml)
+          if [[ -n "${REQUIRED_REFS_B64}" ]]; then
+            required="${RUNNER_TEMP}/required-refs.txt"
+            if ! printf '%s' "${REQUIRED_REFS_B64}" | base64 -d > "${required}" 2>/dev/null; then
+              echo "::error::required_refs_b64 is not valid base64"
+              exit 1
+            fi
+            cat "${required}"
+            args+=(--required-refs-file "${required}")
+          fi
+
+          python3 heimdall/mirror.py render "${args[@]}"
+
+      - name: set up buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: login docker to the registry
+        if: inputs.dry_run != true
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: build and push the catalogue image
+        id: build
+        env:
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+
+          # the owner comes from the configuration, not from the repository
+          # name: an uppercase organization would become an invalid tag path
+          catalogue="$(jq -r '"\(.target_registry)/\(.target_owner)/\(.catalogue_image)"' heimdall/config.json)"
+          reference="${catalogue}:${PUBLISH_VERSION}"
+          echo "reference=${reference}" >> "${GITHUB_OUTPUT}"
+
+          # no attestations and one platform: the catalogue is a plain layer and
+          # talosctl matches the platform of the image config
+          output=(--output "type=registry")
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            output=(--output "type=cacheonly")
+          fi
+
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg STAGE_DIR=. \
+            -f heimdall/Dockerfile \
+            -t "${reference}" \
+            "${output[@]}" \
+            heimdall/stage
+
+      - name: sign and verify the catalogue image
+        if: inputs.dry_run != true
+        env:
+          REFERENCE: ${{ steps.build.outputs.reference }}
+        run: |
+          set -euo pipefail
+
+          digest="$(crane digest "${REFERENCE}")"
+          pinned="${REFERENCE}@${digest}"
+          echo "published ${pinned}"
+
+          cosign sign --yes "${pinned}"
+          cosign verify \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${pinned}"
+
+      - name: fetch the catalogue back
+        if: inputs.dry_run != true
+        env:
+          REFERENCE: ${{ steps.build.outputs.reference }}
+        run: |
+          set -euo pipefail
+
+          # reading it the way talosctl does: the tar root, the exact entry name
+          crane export "${REFERENCE}" - | tar -xO -f - overlays.yaml |
+            diff -u heimdall/stage/overlays.yaml -
+
+          platform="$(crane config "${REFERENCE}" | jq -r '"\(.os)/\(.architecture)"')"
+          if [[ "${platform}" != "linux/amd64" ]]; then
+            echo "::error::the catalogue image reports ${platform}, not linux/amd64"
+            exit 1
+          fi
